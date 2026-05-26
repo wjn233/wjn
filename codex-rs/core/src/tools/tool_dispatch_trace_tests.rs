@@ -72,9 +72,9 @@ async fn dispatch_lifecycle_trace_records_direct_and_code_mode_requesters() -> a
         "await tools.test_tool({})",
     );
 
-    let registry = ToolRegistry::with_handler_for_test(Arc::new(TestHandler {
+    let registry = ToolRegistry::from_tools([Arc::new(TestHandler {
         tool_name: codex_tools::ToolName::plain("test_tool"),
-    }));
+    }) as Arc<dyn CoreToolRuntime>]);
     let session = Arc::new(session);
     let turn = Arc::new(turn);
 
@@ -153,7 +153,7 @@ async fn dispatch_lifecycle_trace_records_unsupported_tool_failures() -> anyhow:
     let (mut session, turn) = make_session_and_context().await;
     attach_test_trace(&mut session, &turn, temp.path())?;
 
-    let registry = ToolRegistry::empty_for_test();
+    let registry = ToolRegistry::default();
     let session = Arc::new(session);
     let turn = Arc::new(turn);
 
@@ -183,9 +183,9 @@ async fn dispatch_lifecycle_trace_records_incompatible_payload_failures() -> any
     let (mut session, turn) = make_session_and_context().await;
     attach_test_trace(&mut session, &turn, temp.path())?;
 
-    let registry = ToolRegistry::with_handler_for_test(Arc::new(TestHandler {
+    let registry = ToolRegistry::from_tools([Arc::new(TestHandler {
         tool_name: codex_tools::ToolName::plain("test_tool"),
-    }));
+    }) as Arc<dyn CoreToolRuntime>]);
     let session = Arc::new(session);
     let turn = Arc::new(turn);
 
@@ -217,7 +217,7 @@ async fn missing_code_mode_wait_traces_only_the_wait_tool_call() -> anyhow::Resu
     let (mut session, turn) = make_session_and_context().await;
     attach_test_trace(&mut session, &turn, temp.path())?;
 
-    let registry = ToolRegistry::with_handler_for_test(Arc::new(CodeModeWaitHandler));
+    let registry = ToolRegistry::from_tools([Arc::new(CodeModeWaitHandler) as Arc<dyn CoreToolRuntime>]);
     let session = Arc::new(session);
     let turn = Arc::new(turn);
 

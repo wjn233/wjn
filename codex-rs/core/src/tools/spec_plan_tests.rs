@@ -88,7 +88,6 @@ impl ToolPlanProbe {
                     .map(|exposure| (name.to_string(), exposure))
             })
             .collect::<BTreeMap<_, _>>();
-
         Self {
             visible_specs,
             visible_names,
@@ -373,7 +372,6 @@ async fn environment_count_controls_environment_backed_tools() {
         "apply_patch",
         "view_image",
     ]);
-
     let multiple_environments = probe(|turn| {
         duplicate_primary_environment(turn);
         set_feature(turn, Feature::ShellTool, /*enabled*/ true);
