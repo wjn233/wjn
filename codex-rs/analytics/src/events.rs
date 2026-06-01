@@ -43,6 +43,7 @@ use serde::Serialize;
 #[serde(rename_all = "snake_case")]
 pub enum AppServerRpcTransport {
     Stdio,
+    UnixSocket,
     Websocket,
     InProcess,
 }
@@ -56,6 +57,7 @@ pub(crate) struct TrackEventsRequest {
 #[serde(untagged)]
 pub(crate) enum TrackEventRequest {
     SkillInvocation(SkillInvocationEventRequest),
+    AppServerStarted(CodexAppServerEventRequest),
     ThreadInitialized(ThreadInitializedEvent),
     GuardianReview(Box<GuardianReviewEventRequest>),
     AppMentioned(CodexAppMentionedEventRequest),
@@ -142,6 +144,27 @@ pub(crate) struct CodexRuntimeMetadata {
     pub(crate) runtime_os: String,
     pub(crate) runtime_os_version: String,
     pub(crate) runtime_arch: String,
+}
+
+/// Analytics parameters emitted when an app-server runtime starts.
+#[derive(Serialize)]
+pub(crate) struct CodexAppServerStartedEventParams {
+    pub(crate) runtime: CodexRuntimeMetadata,
+    pub(crate) rpc_transport: AppServerRpcTransport,
+    /// Elapsed measured startup duration, in milliseconds from a monotonic clock.
+    pub(crate) duration_ms: u64,
+    /// Time at which the event was recorded, in seconds since the Unix epoch.
+    pub(crate) created_at: u64,
+}
+
+/// Analytics events emitted for app-server lifecycle changes.
+#[derive(Serialize)]
+#[serde(tag = "event_type")]
+pub(crate) enum CodexAppServerEventRequest {
+    #[serde(rename = "codex_app_server_started")]
+    Started {
+        event_params: CodexAppServerStartedEventParams,
+    },
 }
 
 #[derive(Serialize)]
