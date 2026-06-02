@@ -1031,7 +1031,7 @@ impl Session {
                 network_proxy: arc_swap::ArcSwapOption::from(network_proxy.map(Arc::new)),
                 network_proxy_audit_metadata,
                 managed_network_requirements_configured,
-                credentialed_routes,
+                credentialed_routes: RwLock::new(credentialed_routes),
                 network_approval: Arc::clone(&network_approval),
                 state_db: state_db_ctx.clone(),
                 live_thread: live_thread_init.as_ref().cloned(),

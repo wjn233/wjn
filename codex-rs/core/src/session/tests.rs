@@ -4670,7 +4670,9 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
         network_proxy: arc_swap::ArcSwapOption::from(None),
         network_proxy_audit_metadata: crate::config::NetworkProxyAuditMetadata::default(),
         managed_network_requirements_configured: false,
-        credentialed_routes: crate::credentialed_routes::CredentialedRoutesSessionConfig::default(),
+        credentialed_routes: RwLock::new(
+            crate::credentialed_routes::CredentialedRoutesSessionConfig::default(),
+        ),
         network_approval: Arc::clone(&network_approval),
         state_db: None,
         live_thread: None,
@@ -6515,7 +6517,9 @@ where
         network_proxy: arc_swap::ArcSwapOption::from(None),
         network_proxy_audit_metadata: crate::config::NetworkProxyAuditMetadata::default(),
         managed_network_requirements_configured: false,
-        credentialed_routes: crate::credentialed_routes::CredentialedRoutesSessionConfig::default(),
+        credentialed_routes: RwLock::new(
+            crate::credentialed_routes::CredentialedRoutesSessionConfig::default(),
+        ),
         network_approval: Arc::clone(&network_approval),
         state_db: state_db.clone(),
         live_thread: None,
