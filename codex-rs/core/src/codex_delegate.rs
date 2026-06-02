@@ -4,7 +4,9 @@ use std::sync::Arc;
 use async_channel::Receiver;
 use async_channel::Sender;
 use codex_analytics::GuardianApprovalRequestSource;
+use codex_app_server_protocol::McpServerElicitationRequestParams;
 use codex_async_utils::OrCancelExt;
+use codex_protocol::approvals::ElicitationRequestEvent;
 use codex_protocol::protocol::ApplyPatchApprovalRequestEvent;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
@@ -334,6 +336,19 @@ async fn forward_events(
                         .await;
                     }
                     Event {
+                        msg: EventMsg::ElicitationRequest(event),
+                        ..
+                    } => {
+                        handle_mcp_elicitation(
+                            &codex,
+                            &parent_session,
+                            &parent_ctx,
+                            event,
+                            &cancel_token,
+                        )
+                        .await;
+                    }
+                    Event {
                         id,
                         msg: EventMsg::McpToolCallBegin(event),
                     } => {
@@ -657,6 +672,113 @@ async fn handle_request_user_input(
     )
     .await;
     let _ = codex.submit(Op::UserInputAnswer { id, response }).await;
+}
+
+async fn handle_mcp_elicitation(
+    codex: &Codex,
+    parent_session: &Arc<Session>,
+    parent_ctx: &Arc<TurnContext>,
+    event: ElicitationRequestEvent,
+    cancel_token: &CancellationToken,
+) {
+    let ElicitationRequestEvent {
+        server_name,
+        id,
+        request,
+        ..
+    } = event;
+    let request = match request.try_into() {
+        Ok(request) => request,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                server_name,
+                request_id = ?id,
+                "failed to parse delegated MCP elicitation request"
+            );
+            let _ = codex
+                .submit(Op::ResolveElicitation {
+                    server_name,
+                    request_id: id,
+                    decision: codex_protocol::approvals::ElicitationAction::Cancel,
+                    content: None,
+                    meta: None,
+                })
+                .await;
+            return;
+        }
+    };
+    let response = if parent_session
+        .services
+        .mcp_connection_manager
+        .read()
+        .await
+        .elicitations_auto_deny()
+    {
+        // Xcode 26.4 cannot render delegated elicitations, so keep its auto-deny behavior.
+        Some(codex_rmcp_client::ElicitationResponse {
+            action: codex_rmcp_client::ElicitationAction::Decline,
+            content: None,
+            meta: None,
+        })
+    } else {
+        // Child MCP request IDs are child-local, so route through a unique parent-side ID.
+        let parent_request_id =
+            rmcp::model::RequestId::String(uuid::Uuid::new_v4().to_string().into());
+        tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                let response = codex_rmcp_client::ElicitationResponse {
+                    action: codex_rmcp_client::ElicitationAction::Cancel,
+                    content: None,
+                    meta: None,
+                };
+                let _ = parent_session
+                    .resolve_elicitation(
+                        server_name.clone(),
+                        parent_request_id.clone(),
+                        response.clone(),
+                    )
+                    .await;
+                Some(response)
+            }
+            response = parent_session.request_mcp_server_elicitation(
+                parent_ctx,
+                parent_request_id.clone(),
+                McpServerElicitationRequestParams {
+                    thread_id: parent_session.conversation_id.to_string(),
+                    turn_id: Some(parent_ctx.sub_id.clone()),
+                    server_name: server_name.clone(),
+                    request,
+                },
+            ) => response,
+        }
+    }
+    .unwrap_or(codex_rmcp_client::ElicitationResponse {
+        action: codex_rmcp_client::ElicitationAction::Cancel,
+        content: None,
+        meta: None,
+    });
+    let decision = match response.action {
+        codex_rmcp_client::ElicitationAction::Accept => {
+            codex_protocol::approvals::ElicitationAction::Accept
+        }
+        codex_rmcp_client::ElicitationAction::Decline => {
+            codex_protocol::approvals::ElicitationAction::Decline
+        }
+        codex_rmcp_client::ElicitationAction::Cancel => {
+            codex_protocol::approvals::ElicitationAction::Cancel
+        }
+    };
+    let _ = codex
+        .submit(Op::ResolveElicitation {
+            server_name,
+            request_id: id,
+            decision,
+            content: response.content,
+            meta: response.meta,
+        })
+        .await;
 }
 
 /// Intercepts delegated legacy MCP approval prompts on the RequestUserInput
