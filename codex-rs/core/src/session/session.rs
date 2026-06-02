@@ -911,11 +911,14 @@ impl Session {
                             Arc::clone(network_policy_decider_session),
                         )
                     });
+            let credentialed_routes = if config.permissions.network.is_some() {
+                crate::credentialed_routes::load_for_session(&config.chatgpt_base_url, auth)
+                    .await
+            } else {
+                crate::credentialed_routes::CredentialedRoutesSessionConfig::default()
+            };
             let (network_proxy, session_network_proxy) =
                 if let Some(spec) = config.permissions.network.as_ref() {
-                    let credentialed_routes =
-                        crate::credentialed_routes::load_for_session(&config.chatgpt_base_url, auth)
-                            .await;
                     let current_exec_policy = exec_policy.current();
                     let (network_proxy, session_network_proxy) = Self::start_managed_network_proxy(
                         ManagedNetworkProxyStartParams {
@@ -1028,6 +1031,7 @@ impl Session {
                 network_proxy: arc_swap::ArcSwapOption::from(network_proxy.map(Arc::new)),
                 network_proxy_audit_metadata,
                 managed_network_requirements_configured,
+                credentialed_routes,
                 network_approval: Arc::clone(&network_approval),
                 state_db: state_db_ctx.clone(),
                 live_thread: live_thread_init.as_ref().cloned(),

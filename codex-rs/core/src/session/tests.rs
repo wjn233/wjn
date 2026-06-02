@@ -717,7 +717,8 @@ async fn start_managed_network_proxy_applies_execpolicy_network_rules() -> anyho
 
     let (started_proxy, _) = Session::start_managed_network_proxy(ManagedNetworkProxyStartParams {
         spec: &spec,
-        credentialed_routes: &[],
+        credentialed_routes: &crate::credentialed_routes::CredentialedRoutesSessionConfig::default(
+        ),
         exec_policy: &exec_policy,
         permission_profile: &permission_profile,
         network_policy_decider: None,
@@ -763,7 +764,8 @@ async fn start_managed_network_proxy_ignores_invalid_execpolicy_network_rules() 
 
     let (started_proxy, _) = Session::start_managed_network_proxy(ManagedNetworkProxyStartParams {
         spec: &spec,
-        credentialed_routes: &[],
+        credentialed_routes: &crate::credentialed_routes::CredentialedRoutesSessionConfig::default(
+        ),
         exec_policy: &exec_policy,
         permission_profile: &permission_profile,
         network_policy_decider: None,
@@ -804,7 +806,8 @@ async fn managed_network_proxy_decider_survives_full_access_start() -> anyhow::R
 
     let (started_proxy, _) = Session::start_managed_network_proxy(ManagedNetworkProxyStartParams {
         spec: &spec,
-        credentialed_routes: &[],
+        credentialed_routes: &crate::credentialed_routes::CredentialedRoutesSessionConfig::default(
+        ),
         exec_policy: &exec_policy,
         permission_profile: &full_access_permission_profile,
         network_policy_decider: Some(network_policy_decider),
@@ -875,7 +878,8 @@ async fn new_turn_refreshes_managed_network_proxy_for_sandbox_change() -> anyhow
     )?;
     let (started_proxy, _) = Session::start_managed_network_proxy(ManagedNetworkProxyStartParams {
         spec: &spec,
-        credentialed_routes: &[],
+        credentialed_routes: &crate::credentialed_routes::CredentialedRoutesSessionConfig::default(
+        ),
         exec_policy: &Policy::empty(),
         permission_profile: &initial_permission_profile,
         network_policy_decider: None,
@@ -4666,6 +4670,7 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
         network_proxy: arc_swap::ArcSwapOption::from(None),
         network_proxy_audit_metadata: crate::config::NetworkProxyAuditMetadata::default(),
         managed_network_requirements_configured: false,
+        credentialed_routes: crate::credentialed_routes::CredentialedRoutesSessionConfig::default(),
         network_approval: Arc::clone(&network_approval),
         state_db: None,
         live_thread: None,
@@ -6510,6 +6515,7 @@ where
         network_proxy: arc_swap::ArcSwapOption::from(None),
         network_proxy_audit_metadata: crate::config::NetworkProxyAuditMetadata::default(),
         managed_network_requirements_configured: false,
+        credentialed_routes: crate::credentialed_routes::CredentialedRoutesSessionConfig::default(),
         network_approval: Arc::clone(&network_approval),
         state_db: state_db.clone(),
         live_thread: None,
