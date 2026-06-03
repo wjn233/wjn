@@ -2282,6 +2282,75 @@ async fn replay_snapshot_with_pending_request_suppresses_replay_notices() {
 }
 
 #[tokio::test]
+async fn repeated_skill_load_warnings_emit_once_until_errors_clear() {
+    let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
+    let cwd = app.chat_widget.config_ref().cwd.to_path_buf();
+    let expected_path = test_path_display("/tmp/user/skills/planning/SKILL.md");
+    let error = codex_app_server_protocol::SkillErrorInfo {
+        path: test_path_buf("/tmp/user/skills/planning/SKILL.md"),
+        message: "invalid YAML".to_string(),
+    };
+    let response = codex_app_server_protocol::SkillsListResponse {
+        data: vec![codex_app_server_protocol::SkillsListEntry {
+            cwd: cwd.clone(),
+            skills: Vec::new(),
+            errors: vec![error],
+        }],
+    };
+
+    app.handle_skills_list_response(response.clone());
+    app.handle_skills_list_response(response.clone());
+
+    let warnings = drain_insert_history_cells(&mut app_event_rx);
+    assert_eq!(warnings.len(), 2);
+    app.transcript_cells.extend(warnings);
+    let rendered = lines_to_single_string(&crate::terminal_hyperlinks::visible_lines(
+        app.render_transcript_lines_for_reflow(/*width*/ 80).lines,
+    ))
+    .replace(&expected_path, "/tmp/user/skills/planning/SKILL.md");
+    assert_app_snapshot!(
+        "repeated_skill_load_warnings_emit_once_until_errors_clear",
+        rendered,
+    );
+
+    app.handle_skills_list_response(codex_app_server_protocol::SkillsListResponse {
+        data: vec![codex_app_server_protocol::SkillsListEntry {
+            cwd: test_path_buf("/tmp/other-project"),
+            skills: Vec::new(),
+            errors: Vec::new(),
+        }],
+    });
+    assert!(drain_insert_history_cells(&mut app_event_rx).is_empty());
+
+    app.handle_skills_list_response(response.clone());
+    assert!(drain_insert_history_cells(&mut app_event_rx).is_empty());
+
+    app.handle_skills_list_response(codex_app_server_protocol::SkillsListResponse {
+        data: vec![codex_app_server_protocol::SkillsListEntry {
+            cwd,
+            skills: Vec::new(),
+            errors: Vec::new(),
+        }],
+    });
+    assert!(drain_insert_history_cells(&mut app_event_rx).is_empty());
+
+    app.handle_skills_list_response(response);
+    assert_eq!(drain_insert_history_cells(&mut app_event_rx).len(), 2);
+}
+
+fn drain_insert_history_cells(
+    app_event_rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+) -> Vec<Arc<dyn HistoryCell>> {
+    let mut cells = Vec::new();
+    while let Ok(event) = app_event_rx.try_recv() {
+        if let AppEvent::InsertHistoryCell(cell) = event {
+            cells.push(cell.into());
+        }
+    }
+    cells
+}
+
+#[tokio::test]
 async fn side_defers_subagent_approval_overlay_until_side_exits() -> Result<()> {
     let mut app = make_test_app().await;
     let main_thread_id =
@@ -3788,6 +3857,7 @@ async fn make_test_app() -> App {
         commit_anim_running: Arc::new(AtomicBool::new(false)),
         status_line_invalid_items_warned: Arc::new(AtomicBool::new(false)),
         terminal_title_invalid_items_warned: Arc::new(AtomicBool::new(false)),
+        skill_load_warnings_by_cwd: HashMap::new(),
         backtrack: BacktrackState::default(),
         backtrack_render_pending: false,
         feedback: codex_feedback::CodexFeedback::new(),
@@ -3851,6 +3921,7 @@ async fn make_test_app_with_channels() -> (
             commit_anim_running: Arc::new(AtomicBool::new(false)),
             status_line_invalid_items_warned: Arc::new(AtomicBool::new(false)),
             terminal_title_invalid_items_warned: Arc::new(AtomicBool::new(false)),
+            skill_load_warnings_by_cwd: HashMap::new(),
             backtrack: BacktrackState::default(),
             backtrack_render_pending: false,
             feedback: codex_feedback::CodexFeedback::new(),
