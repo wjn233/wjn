@@ -1084,6 +1084,8 @@ impl ThreadRequestProcessor {
                 },
                 session_source: None,
                 thread_source,
+                code_mode_session_provider_selection:
+                    codex_core::CodeModeSessionProviderSelection::InProcess,
                 dynamic_tools: core_dynamic_tools,
                 metrics_service_name: service_name,
                 parent_trace: request_trace,

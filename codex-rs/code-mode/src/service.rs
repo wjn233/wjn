@@ -156,6 +156,31 @@ pub trait CodeModeSessionProvider: Send + Sync {
     ) -> CodeModeSessionProviderFuture<'a>;
 }
 
+/// Selects how a code-mode session is provisioned for a Codex session.
+#[derive(Clone, Default)]
+pub enum SessionProviderSelection {
+    #[default]
+    Disabled,
+    InProcess,
+    Custom(Arc<dyn CodeModeSessionProvider>),
+}
+
+impl SessionProviderSelection {
+    pub async fn create_session(
+        &self,
+        delegate: Arc<dyn CodeModeSessionDelegate>,
+    ) -> Result<Option<Arc<dyn CodeModeSession>>, String> {
+        match self {
+            Self::InProcess => InProcessCodeModeSessionProvider
+                .create_session(delegate)
+                .await
+                .map(Some),
+            Self::Disabled => Ok(None),
+            Self::Custom(provider) => provider.create_session(delegate).await.map(Some),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct InProcessCodeModeSessionProvider;
 

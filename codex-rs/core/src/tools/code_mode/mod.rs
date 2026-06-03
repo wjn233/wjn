@@ -13,6 +13,7 @@ use codex_code_mode::CodeModeNestedToolCall;
 use codex_code_mode::CodeModeSession;
 use codex_code_mode::CodeModeToolKind;
 use codex_code_mode::RuntimeResponse;
+use codex_code_mode::SessionProviderSelection;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use serde_json::Value as JsonValue;
 use tokio_util::sync::CancellationToken;
@@ -63,6 +64,7 @@ pub(crate) struct CodeModeService {
 }
 
 impl CodeModeService {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         let dispatch_broker = Arc::new(CodeModeDispatchBroker::new());
         Self {
@@ -71,6 +73,19 @@ impl CodeModeService {
             ))),
             dispatch_broker,
         }
+    }
+
+    pub(crate) async fn from_provider_selection(
+        provider_selection: SessionProviderSelection,
+    ) -> Result<Self, String> {
+        let dispatch_broker = Arc::new(CodeModeDispatchBroker::new());
+        let session = provider_selection
+            .create_session(dispatch_broker.clone())
+            .await?;
+        Ok(Self {
+            session,
+            dispatch_broker,
+        })
     }
 
     pub(crate) async fn execute(

@@ -247,6 +247,8 @@ impl MemoryStartupContext {
                     InternalSessionSource::MemoryConsolidation,
                 )),
                 thread_source: Some(ThreadSource::MemoryConsolidation),
+                code_mode_session_provider_selection:
+                    codex_core::CodeModeSessionProviderSelection::InProcess,
                 dynamic_tools: Vec::new(),
                 metrics_service_name: None,
                 parent_trace: None,

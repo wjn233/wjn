@@ -164,13 +164,18 @@ pub(crate) struct AgentControl {
     /// `ThreadManagerState -> CodexThread -> Session -> SessionServices -> ThreadManagerState`.
     manager: Weak<ThreadManagerState>,
     state: Arc<AgentRegistry>,
+    code_mode_session_provider_selection: codex_code_mode::SessionProviderSelection,
 }
 
 impl AgentControl {
     /// Construct a new `AgentControl` that can spawn/message agents via the given manager state.
-    pub(crate) fn new(manager: Weak<ThreadManagerState>) -> Self {
+    pub(crate) fn new(
+        manager: Weak<ThreadManagerState>,
+        code_mode_session_provider_selection: codex_code_mode::SessionProviderSelection,
+    ) -> Self {
         Self {
             manager,
+            code_mode_session_provider_selection,
             ..Default::default()
         }
     }
@@ -182,6 +187,12 @@ impl AgentControl {
 
     pub(crate) fn session_id(&self) -> SessionId {
         self.session_id
+    }
+
+    pub(crate) fn code_mode_session_provider_selection(
+        &self,
+    ) -> codex_code_mode::SessionProviderSelection {
+        self.code_mode_session_provider_selection.clone()
     }
 
     /// Spawn a new agent thread and submit the initial prompt.
