@@ -20,6 +20,25 @@ use tokio::sync::mpsc;
 pub const WS_REQUEST_HEADER_TRACEPARENT_CLIENT_METADATA_KEY: &str = "ws_request_header_traceparent";
 pub const WS_REQUEST_HEADER_TRACESTATE_CLIENT_METADATA_KEY: &str = "ws_request_header_tracestate";
 
+pub(crate) fn insert_max_output_tokens(
+    body: &mut Value,
+    max_output_tokens: Option<u64>,
+) -> Result<(), ApiError> {
+    let Some(max_output_tokens) = max_output_tokens else {
+        return Ok(());
+    };
+    let Some(body) = body.as_object_mut() else {
+        return Err(ApiError::Stream(
+            "failed to add max_output_tokens to responses request".to_string(),
+        ));
+    };
+    body.insert(
+        "max_output_tokens".to_string(),
+        Value::from(max_output_tokens),
+    );
+    Ok(())
+}
+
 /// Canonical input payload for the compaction endpoint.
 #[derive(Debug, Clone, Serialize)]
 pub struct CompactionInput<'a> {

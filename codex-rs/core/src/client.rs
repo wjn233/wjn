@@ -238,6 +238,7 @@ pub struct ModelClient {
 pub struct ModelClientSession {
     client: ModelClient,
     websocket_session: WebsocketSession,
+    websocket_session_cache_mode: WebsocketSessionCacheMode,
     /// Turn state for sticky routing.
     ///
     /// This is an `OnceLock` that stores the turn state value received from the server
@@ -249,6 +250,12 @@ pub struct ModelClientSession {
     /// keep sending it unchanged between turn requests (e.g., for retries, incremental
     /// appends, or continuation requests), and must not send it between different turns.
     turn_state: Arc<OnceLock<String>>,
+}
+
+#[derive(Clone, Copy)]
+enum WebsocketSessionCacheMode {
+    Shared,
+    Isolated,
 }
 
 #[derive(Debug, Clone)]
@@ -382,6 +389,16 @@ impl ModelClient {
         ModelClientSession {
             client: self.clone(),
             websocket_session: self.take_cached_websocket_session(),
+            websocket_session_cache_mode: WebsocketSessionCacheMode::Shared,
+            turn_state: Arc::new(OnceLock::new()),
+        }
+    }
+
+    pub(crate) fn new_isolated_session(&self) -> ModelClientSession {
+        ModelClientSession {
+            client: self.clone(),
+            websocket_session: WebsocketSession::default(),
+            websocket_session_cache_mode: WebsocketSessionCacheMode::Isolated,
             turn_state: Arc::new(OnceLock::new()),
         }
     }
@@ -951,6 +968,12 @@ impl ModelClient {
 
 impl Drop for ModelClientSession {
     fn drop(&mut self) {
+        if matches!(
+            self.websocket_session_cache_mode,
+            WebsocketSessionCacheMode::Isolated
+        ) {
+            return;
+        }
         let websocket_session = std::mem::take(&mut self.websocket_session);
         self.client
             .store_cached_websocket_session(websocket_session);
@@ -958,7 +981,7 @@ impl Drop for ModelClientSession {
 }
 
 impl ModelClientSession {
-    fn reset_websocket_session(&mut self) {
+    pub(crate) fn reset_websocket_session(&mut self) {
         self.websocket_session.connection = None;
         self.websocket_session.last_request = None;
         self.websocket_session.last_response_rx = None;
@@ -1293,7 +1316,9 @@ impl ModelClientSession {
                 client_setup.api_auth,
             )
             .with_telemetry(Some(request_telemetry), Some(sse_telemetry));
-            let stream_result = client.stream_request(request, options).await;
+            let stream_result = client
+                .stream_request_with_max_output_tokens(request, options, prompt.max_output_tokens)
+                .await;
 
             match stream_result {
                 Ok(stream) => {
@@ -1467,7 +1492,11 @@ impl ModelClientSession {
                     ))
                 })?;
             let stream_result = websocket_connection
-                .stream_request(ws_request, self.websocket_session.connection_reused())
+                .stream_request_with_max_output_tokens(
+                    ws_request,
+                    self.websocket_session.connection_reused(),
+                    prompt.max_output_tokens,
+                )
                 .await
                 .map_err(|err| {
                     let response_debug_context =
@@ -1640,10 +1669,11 @@ impl ModelClientSession {
         }
     }
 
-    /// Permanently disables WebSockets for this Codex session and resets WebSocket state.
+    /// Disables WebSockets for this Codex session and resets WebSocket state.
     ///
-    /// This is used after exhausting the provider retry budget, to force subsequent requests onto
-    /// the HTTP transport.
+    /// Shared sessions permanently force subsequent requests onto HTTP after exhausting the
+    /// provider retry budget. Isolated sessions only reset their own WebSocket state, so hidden
+    /// best-effort requests cannot change transport behavior for real turns.
     ///
     /// Returns `true` if this call activated fallback, or `false` if fallback was already active.
     pub(crate) fn try_switch_fallback_transport(
@@ -1651,9 +1681,12 @@ impl ModelClientSession {
         session_telemetry: &SessionTelemetry,
         model_info: &ModelInfo,
     ) -> bool {
-        let activated = self
-            .client
-            .force_http_fallback(session_telemetry, model_info);
+        let activated = match self.websocket_session_cache_mode {
+            WebsocketSessionCacheMode::Shared => self
+                .client
+                .force_http_fallback(session_telemetry, model_info),
+            WebsocketSessionCacheMode::Isolated => false,
+        };
         self.websocket_session = WebsocketSession::default();
         activated
     }
