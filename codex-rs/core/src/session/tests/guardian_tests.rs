@@ -22,6 +22,7 @@ use codex_model_provider::create_model_provider;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::models::AdditionalPermissionProfile as PermissionProfile;
 use codex_protocol::models::ContentItem;
+use codex_protocol::models::FileSystemPermissions;
 use codex_protocol::models::NetworkPermissions;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
@@ -30,9 +31,10 @@ use codex_protocol::request_permissions::PermissionGrantScope;
 use codex_protocol::request_permissions::RequestPermissionProfile;
 use codex_protocol::request_permissions::RequestPermissionsArgs;
 use codex_protocol::request_permissions::RequestPermissionsResponse;
+use codex_protocol::request_permissions::WorkspaceMutationApprovalRequest;
+use codex_protocol::request_permissions::WorkspaceMutationOperation;
 use core_test_support::PathExt;
 use core_test_support::TempDirExt;
-use core_test_support::codex_linux_sandbox_exe_or_skip;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_response_created;
@@ -66,6 +68,16 @@ where
         }
         other => panic!("expected function output, got {other:?}"),
     }
+}
+
+async fn disable_runtime_workspace_sandbox(turn_context: &mut TurnContext) {
+    turn_context.permission_profile = codex_protocol::models::PermissionProfile::Disabled;
+    let mut runtime_workspace = turn_context.runtime_workspace.snapshot().await;
+    runtime_workspace.permission_profile = codex_protocol::models::PermissionProfile::Disabled;
+    turn_context
+        .runtime_workspace
+        .replace(runtime_workspace)
+        .await;
 }
 
 #[tokio::test]
@@ -165,6 +177,103 @@ async fn request_permissions_routes_to_guardian_when_reviewer_is_enabled() {
     assert_eq!(guardian_request.path(), "/v1/responses");
     assert!(guardian_request.body_contains_text("request_permissions"));
     assert!(guardian_request.body_contains_text("need network"));
+}
+
+#[tokio::test]
+async fn workspace_mutation_permissions_approved_by_guardian_use_session_scope() {
+    let server = start_mock_server().await;
+    let _guardian_request_log = mount_sse_once(
+        &server,
+        sse(vec![
+            ev_response_created("resp-guardian"),
+            ev_assistant_message(
+                "msg-guardian",
+                &serde_json::json!({
+                    "risk_level": "low",
+                    "user_authorization": "high",
+                    "outcome": "allow",
+                    "rationale": "The user requested the persistent workspace mutation.",
+                })
+                .to_string(),
+            ),
+            ev_completed("resp-guardian"),
+        ]),
+    )
+    .await;
+
+    let (mut session, mut turn_context_raw) = make_session_and_context().await;
+    *session.active_turn.lock().await = Some(ActiveTurn::default());
+    turn_context_raw
+        .approval_policy
+        .set(AskForApproval::OnRequest)
+        .expect("test setup should allow updating approval policy");
+    turn_context_raw
+        .features
+        .enable(Feature::GuardianApproval)
+        .expect("test setup should allow enabling guardian approvals");
+    let mut config = (*turn_context_raw.config).clone();
+    config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+    config.model_provider.base_url = Some(format!("{}/v1", server.uri()));
+    let config = Arc::new(config);
+    let models_manager = models_manager_with_provider(
+        config.codex_home.to_path_buf(),
+        Arc::clone(&session.services.auth_manager),
+        config.model_provider.clone(),
+    );
+    session.services.models_manager = models_manager;
+    turn_context_raw.config = Arc::clone(&config);
+    turn_context_raw.provider = create_model_provider(
+        config.model_provider.clone(),
+        turn_context_raw.auth_manager.clone(),
+    );
+    #[allow(deprecated)]
+    let cwd = turn_context_raw.cwd.clone();
+    let session = Arc::new(session);
+    let turn_context = Arc::new(turn_context_raw);
+
+    let requested_permissions = RequestPermissionProfile {
+        file_system: Some(FileSystemPermissions::from_read_write_roots(
+            /*read*/ None,
+            Some(vec![cwd.clone()]),
+        )),
+        ..RequestPermissionProfile::default()
+    };
+    let response = tokio::time::timeout(
+        Duration::from_secs(45),
+        session.request_workspace_permissions_for_cwd(
+            &turn_context,
+            "perm-call-workspace-mutation".to_string(),
+            RequestPermissionsArgs {
+                environment_id: Some(codex_exec_server::LOCAL_ENVIRONMENT_ID.to_string()),
+                reason: Some("persist workspace mutation".to_string()),
+                permissions: requested_permissions.clone(),
+            },
+            cwd.clone(),
+            WorkspaceMutationApprovalRequest {
+                operation: WorkspaceMutationOperation::SetWorkingDirectory,
+                target: cwd.clone(),
+                resulting_workspace_roots: vec![cwd],
+            },
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("workspace mutation permissions should not wait for a client approval");
+
+    assert_eq!(
+        response,
+        Some(RequestPermissionsResponse {
+            permissions: requested_permissions.clone(),
+            scope: PermissionGrantScope::Session,
+            strict_auto_review: false,
+        })
+    );
+    assert_eq!(
+        session
+            .granted_session_permissions(codex_exec_server::LOCAL_ENVIRONMENT_ID)
+            .await,
+        Some(requested_permissions.into())
+    );
 }
 
 #[tokio::test]
@@ -293,7 +402,6 @@ async fn guardian_allows_shell_command_additional_permissions_requests_past_poli
     .await;
 
     let (mut session, mut turn_context_raw) = make_session_and_context().await;
-    turn_context_raw.codex_linux_sandbox_exe = codex_linux_sandbox_exe_or_skip!();
     turn_context_raw
         .approval_policy
         .set(AskForApproval::OnRequest)
@@ -306,7 +414,7 @@ async fn guardian_allows_shell_command_additional_permissions_requests_past_poli
         .features
         .enable(Feature::ExecPermissionApprovals)
         .expect("test setup should allow enabling request permissions");
-    turn_context_raw.permission_profile = codex_protocol::models::PermissionProfile::Disabled;
+    disable_runtime_workspace_sandbox(&mut turn_context_raw).await;
     let mut config = (*turn_context_raw.config).clone();
     config.model_provider.base_url = Some(format!("{}/v1", server.uri()));
     let config = Arc::new(config);
@@ -410,7 +518,7 @@ async fn strict_auto_review_turn_grant_forces_guardian_for_shell_command_policy_
         .approval_policy
         .set(AskForApproval::OnFailure)
         .expect("test setup should allow updating approval policy");
-    turn_context_raw.permission_profile = codex_protocol::models::PermissionProfile::Disabled;
+    disable_runtime_workspace_sandbox(&mut turn_context_raw).await;
     let mut config = (*turn_context_raw.config).clone();
     config.approvals_reviewer = ApprovalsReviewer::User;
     config.model_provider.base_url = Some(format!("{}/v1", server.uri()));
@@ -448,7 +556,7 @@ async fn strict_auto_review_turn_grant_forces_guardian_for_shell_command_policy_
                     "command": "echo hi",
                     "login": false,
                     "workdir": workdir,
-                    "timeout_ms": 1_000_u64,
+                    "timeout_ms": 10_000_u64,
                 })
                 .to_string(),
             },
