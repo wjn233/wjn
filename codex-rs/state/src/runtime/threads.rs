@@ -31,7 +31,8 @@ SELECT
     threads.archived_at,
     threads.git_sha,
     threads.git_branch,
-    threads.git_origin_url
+    threads.git_origin_url,
+    threads.used_connector_ids
 FROM threads
 WHERE threads.id = ?
             "#,
@@ -506,8 +507,9 @@ INSERT INTO threads (
     git_sha,
     git_branch,
     git_origin_url,
+    used_connector_ids,
     memory_mode
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO NOTHING
             "#,
         )
@@ -547,6 +549,7 @@ ON CONFLICT(id) DO NOTHING
         .bind(metadata.git_sha.as_deref())
         .bind(metadata.git_branch.as_deref())
         .bind(metadata.git_origin_url.as_deref())
+        .bind(used_connector_ids_json(&metadata.used_connector_ids)?)
         .bind("enabled")
         .execute(self.pool.as_ref())
         .await?;
@@ -566,6 +569,48 @@ ON CONFLICT(id) DO NOTHING
             .execute(self.pool.as_ref())
             .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn merge_thread_used_connector_ids(
+        &self,
+        thread_id: ThreadId,
+        used_connector_ids: &[String],
+    ) -> anyhow::Result<bool> {
+        if used_connector_ids.is_empty() {
+            return Ok(false);
+        }
+
+        let thread_id = thread_id.to_string();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current_json: Option<String> =
+            sqlx::query_scalar("SELECT used_connector_ids FROM threads WHERE id = ?")
+                .bind(&thread_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(current_json) = current_json else {
+            tx.commit().await?;
+            return Ok(false);
+        };
+        let mut merged = serde_json::from_str::<Vec<String>>(&current_json)
+            .map_err(|err| anyhow::anyhow!("invalid used_connector_ids JSON: {err}"))?;
+        let mut changed = false;
+        for connector_id in used_connector_ids {
+            if !merged.contains(connector_id) {
+                merged.push(connector_id.clone());
+                changed = true;
+            }
+        }
+
+        if changed {
+            sqlx::query("UPDATE threads SET used_connector_ids = ? WHERE id = ?")
+                .bind(used_connector_ids_json(&merged)?)
+                .bind(thread_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        tx.commit().await?;
+        Ok(changed)
     }
 
     pub async fn update_thread_title(
@@ -712,8 +757,9 @@ INSERT INTO threads (
     git_sha,
     git_branch,
     git_origin_url,
+    used_connector_ids,
     memory_mode
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
     rollout_path = excluded.rollout_path,
     created_at = excluded.created_at,
@@ -740,7 +786,8 @@ ON CONFLICT(id) DO UPDATE SET
     archived_at = excluded.archived_at,
     git_sha = COALESCE(threads.git_sha, excluded.git_sha),
     git_branch = COALESCE(threads.git_branch, excluded.git_branch),
-    git_origin_url = COALESCE(threads.git_origin_url, excluded.git_origin_url)
+    git_origin_url = COALESCE(threads.git_origin_url, excluded.git_origin_url),
+    used_connector_ids = threads.used_connector_ids
             "#,
         )
         .bind(metadata.id.to_string())
@@ -779,6 +826,7 @@ ON CONFLICT(id) DO UPDATE SET
         .bind(metadata.git_sha.as_deref())
         .bind(metadata.git_branch.as_deref())
         .bind(metadata.git_origin_url.as_deref())
+        .bind(used_connector_ids_json(&metadata.used_connector_ids)?)
         .bind(creation_memory_mode.unwrap_or("enabled"))
         .execute(self.pool.as_ref())
         .await?;
@@ -942,9 +990,15 @@ SELECT
     threads.archived_at,
     threads.git_sha,
     threads.git_branch,
-    threads.git_origin_url
+    threads.git_origin_url,
+    threads.used_connector_ids
 "#,
     );
+}
+
+fn used_connector_ids_json(used_connector_ids: &[String]) -> anyhow::Result<String> {
+    serde_json::to_string(used_connector_ids)
+        .map_err(|err| anyhow::anyhow!("failed to serialize used connector ids: {err}"))
 }
 
 pub(super) fn extract_memory_mode(items: &[RolloutItem]) -> Option<String> {
@@ -1136,6 +1190,55 @@ mod tests {
                 .await
                 .expect("memory mode should remain readable");
         assert_eq!(memory_mode, "disabled");
+    }
+
+    #[tokio::test]
+    async fn used_connector_ids_are_merged_explicitly_and_preserved_by_upsert() {
+        let codex_home = unique_temp_dir();
+        let runtime = StateRuntime::init(codex_home.clone(), "test-provider".to_string())
+            .await
+            .expect("state db should initialize");
+        let thread_id =
+            ThreadId::from_string("00000000-0000-0000-0000-000000000123").expect("valid thread id");
+        let mut metadata = test_thread_metadata(&codex_home, thread_id, codex_home.clone());
+
+        runtime
+            .upsert_thread(&metadata)
+            .await
+            .expect("initial insert should succeed");
+        runtime
+            .merge_thread_used_connector_ids(
+                thread_id,
+                &[
+                    "connector_calendar".to_string(),
+                    "connector_drive".to_string(),
+                ],
+            )
+            .await
+            .expect("used connector update should succeed");
+        runtime
+            .merge_thread_used_connector_ids(thread_id, &["connector_calendar".to_string()])
+            .await
+            .expect("older used connector update should succeed");
+
+        metadata.title = "updated title".to_string();
+        runtime
+            .upsert_thread(&metadata)
+            .await
+            .expect("upsert should succeed");
+
+        let persisted = runtime
+            .get_thread(thread_id)
+            .await
+            .expect("thread should load")
+            .expect("thread should exist");
+        assert_eq!(
+            persisted.used_connector_ids,
+            vec![
+                "connector_calendar".to_string(),
+                "connector_drive".to_string()
+            ]
+        );
     }
 
     #[tokio::test]
