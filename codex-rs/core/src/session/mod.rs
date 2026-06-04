@@ -3396,6 +3396,7 @@ async fn build_hooks_for_config(
         plugin_hook_load_warnings,
         shell_program: Some(hook_shell_program),
         shell_args: hook_shell_argv,
+        prompt_hook_runner: None,
     })
 }
 
