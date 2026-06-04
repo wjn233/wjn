@@ -88,6 +88,45 @@ fn next_add_to_history_event(rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppEv
 }
 
 #[tokio::test]
+async fn slash_cwd_without_path_requests_workspace_read() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(Some("gpt-5.4")).await;
+
+    chat.dispatch_command(SlashCommand::Cwd);
+
+    assert_matches!(rx.try_recv(), Ok(AppEvent::ReadThreadWorkspace));
+}
+
+#[tokio::test]
+async fn slash_cwd_with_path_requests_working_directory_update() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(Some("gpt-5.4")).await;
+
+    chat.dispatch_command_with_args(SlashCommand::Cwd, "../stack-layer".to_string(), Vec::new());
+
+    assert_matches!(
+        rx.try_recv(),
+        Ok(AppEvent::UpdateThreadWorkspace {
+            operation: codex_app_server_protocol::WorkspaceMutationOperation::SetWorkingDirectory,
+            path,
+        }) if path == "../stack-layer"
+    );
+}
+
+#[tokio::test]
+async fn slash_add_dir_with_path_requests_workspace_root_update() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(Some("gpt-5.4")).await;
+
+    chat.dispatch_command_with_args(SlashCommand::AddDir, "../shared".to_string(), Vec::new());
+
+    assert_matches!(
+        rx.try_recv(),
+        Ok(AppEvent::UpdateThreadWorkspace {
+            operation: codex_app_server_protocol::WorkspaceMutationOperation::AddWorkspaceRoot,
+            path,
+        }) if path == "../shared"
+    );
+}
+
+#[tokio::test]
 async fn service_tier_commands_lowercase_catalog_names() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(Some("gpt-5.4")).await;
     let mut preset = get_available_model(&chat, "gpt-5.4");
@@ -172,6 +211,33 @@ async fn queued_slash_compact_dispatches_after_active_turn() {
             .any(|event| matches!(event, AppEvent::CodexOp(Op::Compact))),
         "expected queued /compact to submit compact op; events: {events:?}"
     );
+}
+
+#[tokio::test]
+async fn queued_slash_cwd_stops_before_next_queued_message() {
+    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.thread_id = Some(ThreadId::new());
+    handle_turn_started(&mut chat, "turn-1");
+
+    queue_composer_text_with_tab(&mut chat, "/cwd ../stack-layer");
+    queue_composer_text_with_tab(&mut chat, "hello after cwd");
+
+    complete_turn_with_message(&mut chat, "turn-1", Some("done"));
+
+    let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AppEvent::UpdateThreadWorkspace {
+                operation:
+                    codex_app_server_protocol::WorkspaceMutationOperation::SetWorkingDirectory,
+                path,
+            } if path == "../stack-layer"
+        )),
+        "expected queued /cwd to request a workspace update; events: {events:?}"
+    );
+    assert_eq!(chat.input_queue.queued_user_messages.len(), 1);
+    assert_matches!(op_rx.try_recv(), Err(TryRecvError::Empty));
 }
 
 #[tokio::test]

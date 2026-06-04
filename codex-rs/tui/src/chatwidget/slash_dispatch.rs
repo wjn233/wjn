@@ -35,6 +35,7 @@ const SIDE_SLASH_COMMAND_UNAVAILABLE_HINT: &str =
 const GOAL_USAGE: &str = "Usage: /goal <objective>";
 const GOAL_USAGE_HINT: &str = "Example: /goal improve benchmark coverage";
 const RAW_USAGE: &str = "Usage: /raw [on|off]";
+const ADD_DIR_USAGE: &str = "Usage: /add-dir <path>";
 
 impl ChatWidget {
     /// Dispatch a bare slash command and record its staged local-history entry.
@@ -269,6 +270,12 @@ impl ChatWidget {
                     );
                 }
             }
+            SlashCommand::Cwd => {
+                self.app_event_tx.send(AppEvent::ReadThreadWorkspace);
+            }
+            SlashCommand::AddDir => {
+                self.add_error_message(ADD_DIR_USAGE.to_string());
+            }
             SlashCommand::Side | SlashCommand::Btw => {
                 self.request_empty_side_conversation(cmd);
             }
@@ -400,18 +407,23 @@ impl ChatWidget {
                 self.add_hooks_output();
             }
             SlashCommand::Status => {
-                if self.should_prefetch_rate_limits() {
+                let (refreshing_rate_limits, request_id) = if self.should_prefetch_rate_limits() {
                     let request_id = self.next_status_refresh_request_id;
                     self.next_status_refresh_request_id =
                         self.next_status_refresh_request_id.wrapping_add(1);
-                    self.add_status_output(/*refreshing_rate_limits*/ true, Some(request_id));
+                    (true, Some(request_id))
+                } else {
+                    (false, None)
+                };
+                self.app_event_tx
+                    .send(AppEvent::ReadThreadWorkspaceForStatus {
+                        refreshing_rate_limits,
+                        request_id,
+                    });
+                if let Some(request_id) = request_id {
                     self.app_event_tx.send(AppEvent::RefreshRateLimits {
                         origin: RateLimitRefreshOrigin::StatusCommand { request_id },
                     });
-                } else {
-                    self.add_status_output(
-                        /*refreshing_rate_limits*/ false, /*request_id*/ None,
-                    );
                 }
             }
             SlashCommand::Ide => {
@@ -809,6 +821,20 @@ impl ChatWidget {
                 self.app_event_tx
                     .send(AppEvent::BeginWindowsSandboxGrantReadRoot { path: args });
             }
+            SlashCommand::Cwd if !trimmed.is_empty() => {
+                self.app_event_tx.send(AppEvent::UpdateThreadWorkspace {
+                    operation:
+                        codex_app_server_protocol::WorkspaceMutationOperation::SetWorkingDirectory,
+                    path: args,
+                });
+            }
+            SlashCommand::AddDir if !trimmed.is_empty() => {
+                self.app_event_tx.send(AppEvent::UpdateThreadWorkspace {
+                    operation:
+                        codex_app_server_protocol::WorkspaceMutationOperation::AddWorkspaceRoot,
+                    path: args,
+                });
+            }
             SlashCommand::Pets
                 if matches!(
                     args.trim().to_ascii_lowercase().as_str(),
@@ -977,6 +1003,8 @@ impl ChatWidget {
             | SlashCommand::Rename
             | SlashCommand::TestApproval => QueueDrain::Continue,
             SlashCommand::Feedback
+            | SlashCommand::Cwd
+            | SlashCommand::AddDir
             | SlashCommand::New
             | SlashCommand::Archive
             | SlashCommand::Clear
