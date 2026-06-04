@@ -187,6 +187,65 @@ fn bash_snapshot_preserves_multiline_exports() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn zsh_snapshot_preserves_tied_path_exports() -> Result<()> {
+    for (zshrc_prefix, expected_export) in [
+        ("", "export -T PATH path="),
+        ("typeset -U PATH path\n", "export -UT PATH path="),
+    ] {
+        let dir = tempdir()?;
+        let tool_dir = dir.path().join("toolbin");
+        let expected_path = format!("{}:/usr/bin:/bin", tool_dir.display());
+        std::fs::write(
+            dir.path().join(".zshrc"),
+            format!("{zshrc_prefix}export PATH='{expected_path}'\ninteger -x SNAPSHOT_NUMBER=7\n"),
+        )?;
+
+        let output = Command::new("/bin/zsh")
+            .arg("-fc")
+            .arg(zsh_snapshot_script())
+            .env("ZDOTDIR", dir.path())
+            .output()?;
+        assert!(output.status.success());
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(expected_export),
+            "snapshot should include {expected_export:?}; stdout={stdout:?}"
+        );
+        assert!(
+            stdout.contains("export -i SNAPSHOT_NUMBER=7"),
+            "snapshot should include attributed integer export; stdout={stdout:?}"
+        );
+
+        let snapshot_path = dir.path().join("snapshot.sh");
+        std::fs::write(&snapshot_path, stdout.as_bytes())?;
+
+        let validate = Command::new("/bin/zsh")
+            .arg("-fc")
+            .arg(
+                "PATH=/should/not/survive; SNAPSHOT_NUMBER=9; . \"$1\"; \
+                 print -r -- \"$PATH\"; print -r -- \"$SNAPSHOT_NUMBER\"",
+            )
+            .arg("zsh")
+            .arg(&snapshot_path)
+            .output()?;
+        assert!(
+            validate.status.success(),
+            "snapshot validation failed: {}",
+            String::from_utf8_lossy(&validate.stderr)
+        );
+
+        assert_eq!(
+            String::from_utf8_lossy(&validate.stdout).trim(),
+            format!("{expected_path}\n7")
+        );
+    }
+
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn try_new_creates_and_deletes_snapshot_file() -> Result<()> {

@@ -342,7 +342,10 @@ export_lines=$(export -p | awk '
   line=$0
   name=line
   sub(/^(export|declare -x|typeset -x) /, "", name)
-  sub(/=.*/, "", name)
+  # Zsh prefixes attributed exports with an option group and prints tied
+  # parameters with another name, as in `export -UT PATH path=(...)`.
+  sub(/^-[^ ]+ /, "", name)
+  sub(/[ =].*/, "", name)
   if (name ~ /^(EXCLUDED_EXPORTS)$/) {
     next
   }
