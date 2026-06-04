@@ -214,6 +214,7 @@ use self::config_lock::validate_config_lock_if_configured;
 #[cfg(test)]
 use self::handlers::submission_dispatch_span;
 use self::handlers::submission_loop;
+pub(crate) use self::handlers::thread_settings_applied_event;
 pub(crate) use self::input_queue::TurnInput;
 pub(crate) use self::input_queue::TurnInputQueue;
 use self::review::spawn_review_thread;
@@ -1461,6 +1462,17 @@ impl Session {
             .session_configuration
             .apply(updates)
             .map(|configuration| configuration.thread_config_snapshot())
+    }
+
+    pub(crate) async fn runtime_workspace_mutation_environment_matches(
+        &self,
+        environment_id: &str,
+    ) -> bool {
+        let state = self.state.lock().await;
+        matches!(
+            state.session_configuration.environments.as_slice(),
+            [environment] if environment.environment_id == environment_id
+        )
     }
 
     // Used by the model workspace-mutation tools introduced in a follow-up layer.
