@@ -2,6 +2,7 @@ use codex_network_proxy::NetworkProxy;
 use codex_network_proxy::PROXY_URL_ENV_KEYS;
 use codex_network_proxy::has_proxy_url_env_vars;
 use codex_network_proxy::proxy_url_env_value;
+use codex_protocol::models::MacOsSandboxCapabilities;
 use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_protocol::permissions::NetworkSandboxPolicy;
 use codex_protocol::permissions::PROTECTED_METADATA_PATH_NAMES;
@@ -239,6 +240,59 @@ fn unix_socket_policy(proxy: &ProxyPolicyInputs) -> String {
         ));
     }
     policy
+}
+
+fn seatbelt_string_literal(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn mach_lookup_policy(mach_lookup_services: &[String]) -> String {
+    let services = mach_lookup_services
+        .iter()
+        .map(|service| service.trim())
+        .filter(|service| !service.is_empty())
+        .collect::<BTreeSet<_>>();
+    if services.is_empty() {
+        return String::new();
+    }
+
+    let services = services
+        .into_iter()
+        .map(|service| format!("  (global-name \"{}\")", seatbelt_string_literal(service)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("(allow mach-lookup\n{services}\n)")
+}
+
+fn appleevent_policy(apple_event_destinations: &[String]) -> String {
+    let bundle_ids = apple_event_destinations
+        .iter()
+        .map(|bundle_id| bundle_id.trim())
+        .filter(|bundle_id| !bundle_id.is_empty())
+        .collect::<BTreeSet<_>>();
+    if bundle_ids.is_empty() {
+        return String::new();
+    }
+
+    let destinations = bundle_ids
+        .into_iter()
+        .map(|bundle_id| {
+            format!(
+                "  (appleevent-destination \"{}\")",
+                seatbelt_string_literal(bundle_id)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("(allow appleevent-send\n{destinations}\n)")
+}
+
+fn launch_services_open_policy(launch_services_open: bool) -> String {
+    if launch_services_open {
+        "(allow lsopen)".to_string()
+    } else {
+        String::new()
+    }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -584,6 +638,7 @@ fn create_seatbelt_command_args_for_legacy_policy(
         sandbox_policy_cwd,
         enforce_managed_network,
         network,
+        macos_sandbox_capabilities: None,
         extra_allow_unix_sockets: &[],
     })
 }
@@ -596,6 +651,7 @@ pub struct CreateSeatbeltCommandArgsParams<'a> {
     pub sandbox_policy_cwd: &'a Path,
     pub enforce_managed_network: bool,
     pub network: Option<&'a NetworkProxy>,
+    pub macos_sandbox_capabilities: Option<&'a MacOsSandboxCapabilities>,
     pub extra_allow_unix_sockets: &'a [AbsolutePathBuf],
 }
 
@@ -607,6 +663,7 @@ pub fn create_seatbelt_command_args(args: CreateSeatbeltCommandArgsParams<'_>) -
         sandbox_policy_cwd,
         enforce_managed_network,
         network,
+        macos_sandbox_capabilities,
         extra_allow_unix_sockets,
     } = args;
 
@@ -704,6 +761,17 @@ pub fn create_seatbelt_command_args(args: CreateSeatbeltCommandArgsParams<'_>) -
     let proxy = proxy_policy_inputs(network, extra_allow_unix_sockets);
     let network_policy =
         dynamic_network_policy_for_network(network_sandbox_policy, enforce_managed_network, &proxy);
+    let mach_lookup_policy =
+        mach_lookup_policy(macos_sandbox_capabilities.map_or(&[], |capabilities| {
+            capabilities.mach_lookup_services.as_slice()
+        }));
+    let appleevent_policy =
+        appleevent_policy(macos_sandbox_capabilities.map_or(&[], |capabilities| {
+            capabilities.apple_event_destinations.as_slice()
+        }));
+    let launch_services_open_policy = launch_services_open_policy(
+        macos_sandbox_capabilities.is_some_and(|capabilities| capabilities.launch_services_open),
+    );
 
     let include_platform_defaults = file_system_sandbox_policy.include_platform_defaults();
     let deny_read_policy =
@@ -715,6 +783,15 @@ pub fn create_seatbelt_command_args(args: CreateSeatbeltCommandArgsParams<'_>) -
         deny_read_policy,
         network_policy,
     ];
+    if !mach_lookup_policy.is_empty() {
+        policy_sections.push(mach_lookup_policy);
+    }
+    if !appleevent_policy.is_empty() {
+        policy_sections.push(appleevent_policy);
+    }
+    if !launch_services_open_policy.is_empty() {
+        policy_sections.push(launch_services_open_policy);
+    }
     if include_platform_defaults {
         policy_sections.push(MACOS_RESTRICTED_READ_ONLY_PLATFORM_DEFAULTS.to_string());
     }
