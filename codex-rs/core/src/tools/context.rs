@@ -232,6 +232,44 @@ impl ToolOutput for FunctionToolOutput {
     }
 }
 
+/// Preserves the original typed tool output while rewriting the model-visible
+/// response item.
+pub(crate) struct ModelVisibleRewriteOutput {
+    original_tool_output: Box<dyn ToolOutput>,
+    updated_tool_output: String,
+}
+
+impl ModelVisibleRewriteOutput {
+    pub(crate) fn new(
+        original_tool_output: Box<dyn ToolOutput>,
+        updated_tool_output: String,
+    ) -> Self {
+        Self {
+            original_tool_output,
+            updated_tool_output,
+        }
+    }
+}
+
+impl ToolOutput for ModelVisibleRewriteOutput {
+    fn log_preview(&self) -> String {
+        self.original_tool_output.log_preview()
+    }
+
+    fn success_for_logging(&self) -> bool {
+        self.original_tool_output.success_for_logging()
+    }
+
+    fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
+        FunctionToolOutput::from_text(self.updated_tool_output.clone(), Some(true))
+            .to_response_item(call_id, payload)
+    }
+
+    fn code_mode_result(&self, payload: &ToolPayload) -> JsonValue {
+        self.original_tool_output.code_mode_result(payload)
+    }
+}
+
 pub struct ApplyPatchToolOutput {
     pub text: String,
 }
