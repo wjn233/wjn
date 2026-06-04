@@ -67,6 +67,7 @@ members = [
     "models-manager",
     "network-proxy",
     "ollama",
+    "process",
     "process-hardening",
     "protocol",
     "realtime-webrtc",
@@ -198,6 +199,7 @@ codex-ollama = { path = "ollama" }
 codex-otel = { path = "otel" }
 codex-plugin = { path = "plugin" }
 codex-model-provider = { path = "model-provider" }
+codex-process = { path = "process" }
 codex-process-hardening = { path = "process-hardening" }
 codex-protocol = { path = "protocol" }
 codex-realtime-webrtc = { path = "realtime-webrtc" }
@@ -287,6 +289,7 @@ dns-lookup = "3.0.1"
 dotenvy = "0.15.7"
 dunce = "1.0.4"
 ed25519-dalek = { version = "2.2.0", features = ["pkcs8"] }
+either = "1.15.0"
 encoding_rs = "0.8.35"
 env_logger = "0.11.9"
 eventsource-stream = "0.2.3"
@@ -483,6 +486,7 @@ unwrap_used = "deny"
 ignored = [
     "codex-agent-graph-store",
     "codex-goal-extension",
+    "codex-process", # Registered before callers migrate to spawn_managed().
     "icu_provider",
     "openssl-sys",
     "codex-v8-poc",
