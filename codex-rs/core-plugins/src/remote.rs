@@ -749,12 +749,49 @@ pub(crate) async fn fetch_remote_installed_plugins(
         Ok::<_, RemotePluginCatalogError>((scope, installed_plugins))
     };
 
-    let (global, workspace) = tokio::try_join!(global, workspace)?;
-    let mut installed_plugins = [global, workspace]
-        .into_iter()
-        .flat_map(|(_scope, plugins)| plugins)
-        .map(|plugin| remote_installed_plugin_to_cache_entry(&plugin))
-        .collect::<Result<Vec<_>, _>>()?;
+    let (global, workspace) = tokio::join!(global, workspace);
+
+    let mut installed_plugins = Vec::new();
+    let mut error_if_all_failed = None;
+    let mut any_scope_succeeded = false;
+    for (scope, result) in [
+        (RemotePluginScope::Global, global),
+        (RemotePluginScope::Workspace, workspace),
+    ] {
+        match result {
+            Ok((_scope, plugins)) => {
+                any_scope_succeeded = true;
+                for plugin in plugins {
+                    match remote_installed_plugin_to_cache_entry(&plugin) {
+                        Ok(plugin) => installed_plugins.push(plugin),
+                        Err(err) => {
+                            tracing::warn!(
+                                scope = scope.api_value(),
+                                plugin_id = %plugin.plugin.id,
+                                plugin_name = %plugin.plugin.name,
+                                error = %err,
+                                "skipping malformed remote installed plugin"
+                            );
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    scope = scope.api_value(),
+                    error = %err,
+                    "failed to fetch remote installed plugins for scope"
+                );
+                if error_if_all_failed.is_none() {
+                    error_if_all_failed = Some(err);
+                }
+            }
+        }
+    }
+    if !any_scope_succeeded && let Some(err) = error_if_all_failed {
+        return Err(err);
+    }
+
     installed_plugins.sort_by(|left, right| {
         left.marketplace_name
             .cmp(&right.marketplace_name)
