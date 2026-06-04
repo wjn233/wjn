@@ -332,7 +332,7 @@ impl ChatWidget {
                         .set_connectors_snapshot(Some(snapshot.clone()));
                 } else if let Some(snapshot) = partial_snapshot {
                     warn!(
-                        "failed to load full apps list; falling back to installed apps snapshot: {err}"
+                        "failed to load final apps list; falling back to latest apps update: {err}"
                     );
                     self.refresh_connectors_popup_if_open(&snapshot.connectors);
                     self.connectors.cache = ConnectorsCacheState::Ready(snapshot.clone());
