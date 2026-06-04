@@ -577,28 +577,14 @@ pub(crate) fn mcp_approvals_reviewer(
     server_name: &str,
     connector_id: Option<&str>,
 ) -> ApprovalsReviewer {
-    let app_reviewer = if server_name == CODEX_APPS_MCP_SERVER_NAME {
-        read_user_apps_config(config).and_then(|apps_config| {
-            connector_id
-                .and_then(|connector_id| apps_config.apps.get(connector_id))
-                .and_then(|app| app.approvals_reviewer)
-        })
-    } else {
-        None
-    };
-
-    if let Some(reviewer) = app_reviewer
-        && config
-            .config_layer_stack
-            .requirements()
-            .approvals_reviewer
-            .can_set(&reviewer)
-            .is_ok()
-    {
-        return reviewer;
+    if server_name != CODEX_APPS_MCP_SERVER_NAME {
+        return config.approvals_reviewer;
     }
 
-    config.approvals_reviewer
+    connector_id
+        .and_then(|connector_id| config.app_approvals_reviewers.get(connector_id))
+        .copied()
+        .unwrap_or(config.approvals_reviewer)
 }
 
 fn read_apps_config(config: &Config) -> Option<AppsConfigToml> {
@@ -648,14 +634,12 @@ fn managed_app_tool_approval(
     tool_name: &str,
 ) -> Option<AppToolApproval> {
     let connector_id = connector_id?;
-    requirements_apps_config?
-        .apps
-        .get(connector_id)?
+    let requirement = requirements_apps_config?.apps.get(connector_id)?;
+    requirement
         .tools
-        .as_ref()?
-        .tools
-        .get(tool_name)?
-        .approval_mode
+        .as_ref()
+        .and_then(|tools| tools.tools.get(tool_name))
+        .and_then(|tool| tool.approval_mode)
 }
 
 fn app_is_enabled(apps_config: &AppsConfigToml, connector_id: Option<&str>) -> bool {

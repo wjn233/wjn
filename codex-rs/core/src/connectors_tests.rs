@@ -472,6 +472,149 @@ approvals_reviewer = "user"
     );
 }
 
+#[tokio::test]
+async fn app_approvals_reviewer_uses_allowed_fallback_within_global_constraint() {
+    let codex_home = tempdir().expect("tempdir should succeed");
+    std::fs::write(
+        codex_home.path().join(CONFIG_TOML_FILE),
+        r#"
+approvals_reviewer = "user"
+"#,
+    )
+    .expect("write config");
+    let config = ConfigBuilder::default()
+        .codex_home(codex_home.path().to_path_buf())
+        .cloud_config_bundle(
+            CloudConfigBundleFixture::loader_with_enterprise_requirement(
+                r#"
+allowed_approvals_reviewers = ["user", "auto_review"]
+
+[apps.calendar.allowed_approvals_reviewers]
+user = false
+auto_review = true
+"#,
+            ),
+        )
+        .build()
+        .await
+        .expect("config should build");
+
+    assert_eq!(
+        mcp_approvals_reviewer(&config, CODEX_APPS_MCP_SERVER_NAME, Some("calendar")),
+        ApprovalsReviewer::AutoReview
+    );
+}
+
+#[tokio::test]
+async fn app_approvals_reviewer_respects_app_reviewer_requirements() {
+    for (global, overrides, expected_global, expected_app) in [
+        (
+            "auto_review",
+            BTreeMap::from([(ApprovalsReviewer::User, true)]),
+            ApprovalsReviewer::AutoReview,
+            ApprovalsReviewer::User,
+        ),
+        (
+            "user",
+            BTreeMap::from([(ApprovalsReviewer::AutoReview, true)]),
+            ApprovalsReviewer::User,
+            ApprovalsReviewer::AutoReview,
+        ),
+        (
+            "auto_review",
+            BTreeMap::from([
+                (ApprovalsReviewer::User, true),
+                (ApprovalsReviewer::AutoReview, true),
+            ]),
+            ApprovalsReviewer::AutoReview,
+            ApprovalsReviewer::AutoReview,
+        ),
+    ] {
+        let codex_home = tempdir().expect("tempdir should succeed");
+        std::fs::write(
+            codex_home.path().join(CONFIG_TOML_FILE),
+            format!(
+                r#"
+approvals_reviewer = "{global}"
+"#
+            ),
+        )
+        .expect("write config");
+        let (user, auto_review) = (
+            overrides
+                .get(&ApprovalsReviewer::User)
+                .copied()
+                .unwrap_or(false),
+            overrides
+                .get(&ApprovalsReviewer::AutoReview)
+                .copied()
+                .unwrap_or(false),
+        );
+        let config = ConfigBuilder::default()
+            .codex_home(codex_home.path().to_path_buf())
+            .cloud_config_bundle(
+                CloudConfigBundleFixture::loader_with_enterprise_requirement(format!(
+                    r#"
+[apps.calendar.allowed_approvals_reviewers]
+user = {user}
+auto_review = {auto_review}
+"#
+                )),
+            )
+            .build()
+            .await
+            .expect("config should build");
+
+        assert_eq!(
+            mcp_approvals_reviewer(&config, CODEX_APPS_MCP_SERVER_NAME, Some("calendar")),
+            expected_app
+        );
+        assert_eq!(
+            mcp_approvals_reviewer(&config, CODEX_APPS_MCP_SERVER_NAME, Some("drive")),
+            expected_global
+        );
+    }
+}
+
+#[tokio::test]
+async fn app_approvals_reviewer_is_recomputed_when_global_reviewer_changes() {
+    let codex_home = tempdir().expect("tempdir should succeed");
+    std::fs::write(
+        codex_home.path().join(CONFIG_TOML_FILE),
+        r#"approvals_reviewer = "user"
+"#,
+    )
+    .expect("write config");
+    let mut config = ConfigBuilder::default()
+        .codex_home(codex_home.path().to_path_buf())
+        .cloud_config_bundle(
+            CloudConfigBundleFixture::loader_with_enterprise_requirement(
+                r#"
+allowed_approvals_reviewers = ["user", "auto_review"]
+
+[apps.calendar.allowed_approvals_reviewers]
+user = true
+auto_review = true
+"#,
+            ),
+        )
+        .build()
+        .await
+        .expect("config should build");
+
+    assert_eq!(
+        mcp_approvals_reviewer(&config, CODEX_APPS_MCP_SERVER_NAME, Some("calendar")),
+        ApprovalsReviewer::User
+    );
+
+    config.set_approvals_reviewer(ApprovalsReviewer::AutoReview);
+
+    assert_eq!(
+        mcp_approvals_reviewer(&config, CODEX_APPS_MCP_SERVER_NAME, Some("calendar")),
+        ApprovalsReviewer::AutoReview
+    );
+}
+
 #[test]
 fn requirements_disabled_connector_overrides_enabled_connector() {
     let mut effective_apps = AppsConfigToml {
@@ -489,7 +632,7 @@ fn requirements_disabled_connector_overrides_enabled_connector() {
             "connector_123123".to_string(),
             AppRequirementToml {
                 enabled: Some(false),
-                tools: None,
+                ..Default::default()
             },
         )]),
     };
@@ -522,7 +665,7 @@ fn requirements_enabled_does_not_override_disabled_connector() {
             "connector_123123".to_string(),
             AppRequirementToml {
                 enabled: Some(true),
-                tools: None,
+                ..Default::default()
             },
         )]),
     };
@@ -635,7 +778,7 @@ async fn local_requirements_disable_connector_overrides_user_apps_config() {
                 "connector_123123".to_string(),
                 AppRequirementToml {
                     enabled: Some(false),
-                    tools: None,
+                    ..Default::default()
                 },
             )]),
         }),
@@ -687,7 +830,7 @@ async fn local_requirements_disable_connector_applies_without_user_apps_table() 
                 "connector_123123".to_string(),
                 AppRequirementToml {
                     enabled: Some(false),
-                    tools: None,
+                    ..Default::default()
                 },
             )]),
         }),
@@ -729,7 +872,7 @@ async fn with_app_enabled_state_preserves_unrelated_disabled_connector() {
                 "connector_drive".to_string(),
                 AppRequirementToml {
                     enabled: Some(false),
-                    tools: None,
+                    ..Default::default()
                 },
             )]),
         }),
@@ -811,7 +954,6 @@ fn app_tool_requirements(
         apps: BTreeMap::from([(
             app_id.to_string(),
             AppRequirementToml {
-                enabled: None,
                 tools: Some(AppToolsRequirementsToml {
                     tools: BTreeMap::from([(
                         tool_name.to_string(),
@@ -820,6 +962,7 @@ fn app_tool_requirements(
                         },
                     )]),
                 }),
+                ..Default::default()
             },
         )]),
     }

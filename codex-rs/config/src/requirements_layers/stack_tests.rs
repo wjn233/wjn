@@ -227,6 +227,10 @@ shared = false
 [apps.connector_1]
 enabled = false
 
+[apps.connector_1.allowed_approvals_reviewers]
+user = true
+auto_review = true
+
 [apps.connector_1.tools.search]
 approval_mode = "prompt"
 
@@ -244,6 +248,9 @@ shared = true
 
 [apps.connector_1]
 enabled = true
+
+[apps.connector_1.allowed_approvals_reviewers]
+auto_review = false
 
 [apps.connector_1.tools.search]
 approval_mode = "approve"
@@ -264,6 +271,10 @@ shared = true
 
 [apps.connector_1]
 enabled = true
+
+[apps.connector_1.allowed_approvals_reviewers]
+user = true
+auto_review = false
 
 [apps.connector_1.tools.list]
 approval_mode = "prompt"
