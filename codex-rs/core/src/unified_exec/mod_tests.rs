@@ -1,5 +1,6 @@
 use super::head_tail_buffer::HeadTailBuffer;
 use super::*;
+use crate::codex_thread::BackgroundTerminalInfo;
 use crate::exec::ExecCapturePolicy;
 use crate::exec::ExecExpiration;
 use crate::sandboxing::ExecRequest;
@@ -7,8 +8,18 @@ use crate::session::session::Session;
 use crate::session::tests::make_session_and_context;
 use crate::session::turn_context::TurnContext;
 use crate::tools::context::ExecCommandToolOutput;
+use crate::turn_timing::now_unix_timestamp_ms;
 use crate::unified_exec::WriteStdinRequest;
 use crate::unified_exec::process::OutputHandles;
+use async_trait::async_trait;
+use codex_exec_server::ExecProcess;
+use codex_exec_server::ExecProcessEventReceiver;
+use codex_exec_server::ExecServerError;
+use codex_exec_server::ProcessId;
+use codex_exec_server::ReadResponse;
+use codex_exec_server::StartedExecProcess;
+use codex_exec_server::WriteResponse;
+use codex_exec_server::WriteStatus;
 use codex_sandboxing::SandboxType;
 use codex_utils_output_truncation::TruncationPolicy;
 use codex_utils_output_truncation::approx_token_count;
@@ -19,6 +30,8 @@ use pretty_assertions::assert_eq;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::sync::Notify;
+use tokio::sync::watch;
 use tokio::time::Duration;
 use tokio::time::Instant;
 
@@ -47,6 +60,16 @@ async fn exec_command(
 
 fn shell_env() -> HashMap<String, String> {
     std::env::vars().collect()
+}
+
+fn background_terminal(process_id: i32, cwd: AbsolutePathBuf) -> BackgroundTerminalInfo {
+    BackgroundTerminalInfo {
+        item_id: "call".to_string(),
+        process_id: process_id.to_string(),
+        command: "bash -i".to_string(),
+        cwd,
+        started_at_ms: 0,
+    }
 }
 
 fn test_exec_request(
@@ -116,6 +139,9 @@ async fn exec_command_with_tty(
             process: Arc::clone(&process),
             call_id: context.call_id.clone(),
             process_id,
+            cwd: cwd.clone(),
+            started_at_ms: now_unix_timestamp_ms(),
+            initial_exec_command_returned: false,
             hook_command: cmd.to_string(),
             tty,
             network_approval: None,
@@ -158,6 +184,16 @@ async fn exec_command_with_tty(
         manager.release_process_id(process_id).await;
         None
     };
+    if response_process_id.is_some()
+        && let Some(entry) = manager
+            .process_store
+            .lock()
+            .await
+            .processes
+            .get_mut(&process_id)
+    {
+        entry.initial_exec_command_returned = true;
+    }
 
     Ok(ExecCommandToolOutput {
         event_call_id: context.call_id,
@@ -182,6 +218,76 @@ impl SpawnLifecycle for TestSpawnLifecycle {
     fn inherited_fds(&self) -> Vec<i32> {
         self.inherited_fds.clone()
     }
+}
+
+struct BlockingTerminateExecProcess {
+    process_id: ProcessId,
+    terminate_started: Arc<Notify>,
+    allow_terminate: Arc<Notify>,
+    wake_tx: watch::Sender<u64>,
+}
+
+#[async_trait]
+impl ExecProcess for BlockingTerminateExecProcess {
+    fn process_id(&self) -> &ProcessId {
+        &self.process_id
+    }
+
+    fn subscribe_wake(&self) -> watch::Receiver<u64> {
+        self.wake_tx.subscribe()
+    }
+
+    fn subscribe_events(&self) -> ExecProcessEventReceiver {
+        ExecProcessEventReceiver::empty()
+    }
+
+    async fn read(
+        &self,
+        _after_seq: Option<u64>,
+        _max_bytes: Option<usize>,
+        _wait_ms: Option<u64>,
+    ) -> Result<ReadResponse, ExecServerError> {
+        Ok(ReadResponse {
+            chunks: Vec::new(),
+            next_seq: 1,
+            exited: false,
+            exit_code: None,
+            closed: false,
+            failure: None,
+        })
+    }
+
+    async fn write(&self, _chunk: Vec<u8>) -> Result<WriteResponse, ExecServerError> {
+        Ok(WriteResponse {
+            status: WriteStatus::Accepted,
+        })
+    }
+
+    async fn terminate(&self) -> Result<(), ExecServerError> {
+        self.terminate_started.notify_waiters();
+        self.allow_terminate.notified().await;
+        Ok(())
+    }
+}
+
+async fn blocking_terminate_process(
+    process_id: i32,
+    terminate_started: Arc<Notify>,
+    allow_terminate: Arc<Notify>,
+) -> anyhow::Result<UnifiedExecProcess> {
+    let (wake_tx, _wake_rx) = watch::channel(0);
+    let started = StartedExecProcess {
+        process: Arc::new(BlockingTerminateExecProcess {
+            process_id: process_id.to_string().into(),
+            terminate_started,
+            allow_terminate,
+            wake_tx,
+        }),
+    };
+
+    UnifiedExecProcess::from_exec_server_started(started, SandboxType::None)
+        .await
+        .map_err(Into::into)
 }
 
 async fn write_stdin(
@@ -327,6 +433,91 @@ async fn multi_unified_exec_sessions() -> anyhow::Result<()> {
         "session should preserve state"
     );
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_terminals_can_be_listed_and_terminated() -> anyhow::Result<()> {
+    skip_if_sandbox!(Ok(()));
+
+    let (session, turn) = test_session_and_turn().await;
+    #[allow(deprecated)]
+    let cwd = turn.cwd.clone();
+
+    let first_shell = exec_command(
+        &session, &turn, "bash -i", /*yield_time_ms*/ 2_500, /*workdir*/ None,
+    )
+    .await?;
+    let first_process_id = first_shell.process_id.expect("expected process id");
+
+    let second_shell = exec_command(
+        &session, &turn, "bash -i", /*yield_time_ms*/ 2_500, /*workdir*/ None,
+    )
+    .await?;
+    let second_process_id = second_shell.process_id.expect("expected process id");
+
+    let listed_terminals = session.list_background_terminals().await;
+    assert!(
+        listed_terminals
+            .iter()
+            .all(|terminal| terminal.started_at_ms > 0)
+    );
+    assert_eq!(
+        listed_terminals
+            .into_iter()
+            .map(|terminal| BackgroundTerminalInfo {
+                started_at_ms: 0,
+                ..terminal
+            })
+            .collect::<Vec<_>>(),
+        vec![
+            background_terminal(first_process_id, cwd.clone()),
+            background_terminal(second_process_id, cwd.clone()),
+        ]
+    );
+
+    assert!(
+        session
+            .terminate_background_terminal(first_process_id)
+            .await
+    );
+    assert!(
+        !session
+            .terminate_background_terminal(first_process_id)
+            .await
+    );
+
+    let listed_terminals = session.list_background_terminals().await;
+    assert!(
+        listed_terminals
+            .iter()
+            .all(|terminal| terminal.started_at_ms > 0)
+    );
+    assert_eq!(
+        listed_terminals
+            .into_iter()
+            .map(|terminal| BackgroundTerminalInfo {
+                started_at_ms: 0,
+                ..terminal
+            })
+            .collect::<Vec<_>>(),
+        vec![background_terminal(second_process_id, cwd)]
+    );
+
+    let err = write_stdin(
+        &session,
+        first_process_id,
+        "echo should-not-run\n",
+        /*yield_time_ms*/ 100,
+    )
+    .await
+    .expect_err("terminated process should no longer accept stdin");
+    assert!(matches!(
+        err,
+        UnifiedExecError::UnknownProcessId { process_id } if process_id == first_process_id
+    ));
+
+    session.close_unified_exec_processes().await;
     Ok(())
 }
 
@@ -518,6 +709,75 @@ async fn reusing_completed_process_returns_unknown_process() -> anyhow::Result<(
             .await
             .processes
             .is_empty()
+    );
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminating_initial_exec_command_rechecks_initial_response_state() -> anyhow::Result<()> {
+    let (session, turn) = test_session_and_turn().await;
+    let manager = &session.services.unified_exec_manager;
+    let process_id = manager.allocate_process_id().await;
+    let terminate_started = Arc::new(Notify::new());
+    let allow_terminate = Arc::new(Notify::new());
+    let process = Arc::new(
+        blocking_terminate_process(
+            process_id,
+            Arc::clone(&terminate_started),
+            Arc::clone(&allow_terminate),
+        )
+        .await?,
+    );
+    #[allow(deprecated)]
+    let cwd = turn.cwd.clone();
+    manager.process_store.lock().await.processes.insert(
+        process_id,
+        ProcessEntry {
+            process,
+            call_id: "call".to_string(),
+            process_id,
+            cwd,
+            started_at_ms: now_unix_timestamp_ms(),
+            initial_exec_command_returned: false,
+            hook_command: "sleep 60".to_string(),
+            tty: true,
+            network_approval: None,
+            session: Arc::downgrade(&session),
+            last_used: Instant::now(),
+        },
+    );
+
+    let terminate_task = tokio::spawn({
+        let session = Arc::clone(&session);
+        async move { session.terminate_background_terminal(process_id).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), terminate_started.notified())
+        .await
+        .expect("terminate should start");
+
+    {
+        let mut store = manager.process_store.lock().await;
+        let entry = store
+            .processes
+            .get_mut(&process_id)
+            .expect("process should remain stored until initial response returns");
+        entry.initial_exec_command_returned = true;
+    }
+
+    allow_terminate.notify_waiters();
+    let terminated = tokio::time::timeout(Duration::from_secs(2), terminate_task)
+        .await
+        .expect("terminate should finish")
+        .expect("terminate task should not panic");
+    assert!(terminated);
+    assert!(
+        !manager
+            .process_store
+            .lock()
+            .await
+            .processes
+            .contains_key(&process_id)
     );
 
     Ok(())
