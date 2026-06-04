@@ -222,7 +222,8 @@ struct FileSystemSemanticSignature {
 
 /// Runtime matcher for read-deny entries in a filesystem sandbox policy.
 pub struct ReadDenyMatcher {
-    denied_candidates: Vec<Vec<PathBuf>>,
+    exact_candidates: Vec<ResolvedFileSystemEntry>,
+    canonical_deny_candidates: Vec<ResolvedFileSystemEntry>,
     deny_read_matchers: Vec<GlobMatcher>,
     invalid_pattern: bool,
 }
@@ -269,14 +270,33 @@ impl ReadDenyMatcher {
             return Ok(None);
         }
 
-        // Exact roots are stored as all meaningful path spellings we can derive
-        // cheaply. This lets direct tool checks catch both a symlink path and
-        // its canonical target without changing the policy entries themselves.
-        let denied_candidates = file_system_sandbox_policy
-            .get_unreadable_roots_with_cwd(cwd)
-            .into_iter()
-            .map(|path| normalized_and_canonical_candidates(path.as_path()))
+        // Exact entries keep their lexical spelling so the precedence check
+        // mirrors the main resolver. Deny entries also keep canonical spellings
+        // so direct tool checks still catch a denied target reached through a
+        // symlink alias without letting an alias-specific allow reopen the
+        // canonical target.
+        let resolved_entries = file_system_sandbox_policy.resolved_entries_with_cwd(cwd);
+        let canonical_deny_candidates: Vec<ResolvedFileSystemEntry> = resolved_entries
+            .iter()
+            .filter(|entry| !entry.access.can_read())
+            .flat_map(|entry| {
+                normalized_and_canonical_candidates(entry.path.as_path())
+                    .into_iter()
+                    .filter_map(move |path| {
+                        AbsolutePathBuf::from_absolute_path(path).ok().map(|path| {
+                            ResolvedFileSystemEntry {
+                                path,
+                                access: entry.access,
+                            }
+                        })
+                    })
+            })
             .collect();
+        let exact_candidates = if canonical_deny_candidates.is_empty() {
+            Vec::new()
+        } else {
+            resolved_entries
+        };
         // Pattern entries stay as policy-level globs. They are matched at read
         // time here instead of being snapshotted to startup filesystem state.
         let mut invalid_pattern = false;
@@ -293,7 +313,8 @@ impl ReadDenyMatcher {
             }
         }
         Ok(Some(Self {
-            denied_candidates,
+            exact_candidates,
+            canonical_deny_candidates,
             deny_read_matchers,
             invalid_pattern,
         }))
@@ -307,15 +328,39 @@ impl ReadDenyMatcher {
             return true;
         }
 
-        // Check exact roots against each candidate spelling before evaluating
-        // glob matchers. Exact entries are subtree denies; glob entries match
-        // according to the pattern compiler's path-separator rules.
+        // Exact entries preserve most-specific precedence for the lexical
+        // spelling the caller asked about. Canonical spellings are considered
+        // only for deny entries: an explicitly narrower lexical allow may
+        // reopen a descendant, but a broad allow cannot hide a more-specific
+        // canonical deny reached through a symlink alias.
         let path_candidates = normalized_and_canonical_candidates(path);
-        if self.denied_candidates.iter().any(|denied_candidates| {
-            path_candidates.iter().any(|candidate| {
-                denied_candidates.iter().any(|denied_candidate| {
-                    candidate == denied_candidate || candidate.starts_with(denied_candidate)
-                })
+        let lexical_entry = self
+            .exact_candidates
+            .iter()
+            .filter(|entry| path.starts_with(entry.path.as_path()))
+            .max_by_key(|entry| resolved_entry_precedence(entry));
+        if lexical_entry.is_some_and(|entry| !entry.access.can_read()) {
+            return true;
+        }
+        let canonical_deny_entry = self
+            .canonical_deny_candidates
+            .iter()
+            .filter(|entry| {
+                path_candidates
+                    .iter()
+                    .any(|candidate| candidate.starts_with(entry.path.as_path()))
+            })
+            .max_by_key(|entry| resolved_entry_precedence(entry));
+        if canonical_deny_entry.is_some_and(|deny_entry| {
+            !lexical_entry.is_some_and(|entry| {
+                entry.access.can_read()
+                    && normalized_and_canonical_candidates(entry.path.as_path())
+                        .iter()
+                        .any(|candidate| {
+                            candidate.starts_with(deny_entry.path.as_path())
+                                && candidate.components().count()
+                                    > deny_entry.path.as_path().components().count()
+                        })
             })
         }) {
             return true;
@@ -3112,6 +3157,100 @@ mod tests {
             &policy,
             temp.path()
         ));
+    }
+
+    #[test]
+    fn exact_path_denies_honor_more_specific_read_allows() {
+        let temp = TempDir::new().expect("tempdir");
+        let denied_dir = AbsolutePathBuf::resolve_path_against_base("denied", temp.path());
+        let allowed_dir = denied_dir.join("allowed");
+        let allowed_file = allowed_dir.join("visible.txt");
+        let blocked_file = denied_dir.join("blocked.txt");
+        std::fs::create_dir_all(allowed_dir.as_path()).expect("create allowed dir");
+        std::fs::write(allowed_file.as_path(), "visible").expect("write allowed");
+        std::fs::write(blocked_file.as_path(), "blocked").expect("write blocked");
+
+        let policy = FileSystemSandboxPolicy::restricted(vec![
+            FileSystemSandboxEntry {
+                path: FileSystemPath::Path { path: denied_dir },
+                access: FileSystemAccessMode::Deny,
+            },
+            FileSystemSandboxEntry {
+                path: FileSystemPath::Path { path: allowed_dir },
+                access: FileSystemAccessMode::Read,
+            },
+        ]);
+
+        assert!(is_read_denied(blocked_file.as_path(), &policy, temp.path()));
+        assert!(!is_read_denied(
+            allowed_file.as_path(),
+            &policy,
+            temp.path()
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_allow_alias_does_not_reopen_canonical_denied_path() {
+        let temp = TempDir::new().expect("tempdir");
+        let real_dir = temp.path().join("real");
+        let alias_dir = temp.path().join("alias");
+        let real_child = real_dir.join("child");
+        let alias_child = alias_dir.join("child");
+        let real_file = real_child.join("visible.txt");
+        let alias_file = alias_child.join("visible.txt");
+        std::fs::create_dir_all(&real_child).expect("create real child");
+        std::fs::write(&real_file, "visible").expect("write visible");
+        symlink_dir(&real_dir, &alias_dir).expect("symlink alias");
+
+        let policy = FileSystemSandboxPolicy::restricted(vec![
+            FileSystemSandboxEntry {
+                path: FileSystemPath::Path {
+                    path: AbsolutePathBuf::from_absolute_path(&real_dir).expect("absolute real"),
+                },
+                access: FileSystemAccessMode::Deny,
+            },
+            FileSystemSandboxEntry {
+                path: FileSystemPath::Path {
+                    path: AbsolutePathBuf::from_absolute_path(&alias_child)
+                        .expect("absolute alias child"),
+                },
+                access: FileSystemAccessMode::Read,
+            },
+        ]);
+
+        assert!(is_read_denied(real_file.as_path(), &policy, temp.path()));
+        assert!(!is_read_denied(alias_file.as_path(), &policy, temp.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broad_read_allow_does_not_reopen_canonical_deny_via_symlink() {
+        let temp = TempDir::new().expect("tempdir");
+        let real_dir = temp.path().join("real");
+        let alias_dir = temp.path().join("alias");
+        let real_file = real_dir.join("secret.txt");
+        let alias_file = alias_dir.join("secret.txt");
+        std::fs::create_dir_all(&real_dir).expect("create real dir");
+        std::fs::write(&real_file, "secret").expect("write secret");
+        symlink_dir(&real_dir, &alias_dir).expect("symlink alias");
+
+        let policy = FileSystemSandboxPolicy::restricted(vec![
+            FileSystemSandboxEntry {
+                path: FileSystemPath::Special {
+                    value: FileSystemSpecialPath::Root,
+                },
+                access: FileSystemAccessMode::Read,
+            },
+            FileSystemSandboxEntry {
+                path: FileSystemPath::Path {
+                    path: AbsolutePathBuf::from_absolute_path(&real_dir).expect("absolute real"),
+                },
+                access: FileSystemAccessMode::Deny,
+            },
+        ]);
+
+        assert!(is_read_denied(alias_file.as_path(), &policy, temp.path()));
     }
 
     #[cfg(unix)]
