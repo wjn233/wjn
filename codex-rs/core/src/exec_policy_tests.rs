@@ -15,6 +15,7 @@ use codex_config::Sourced;
 use codex_config::config_toml::ConfigToml;
 use codex_config::config_toml::ProjectConfig;
 use codex_protocol::config_types::TrustLevel;
+use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::permissions::FileSystemAccessMode;
 use codex_protocol::permissions::FileSystemPath;
@@ -1127,7 +1128,7 @@ fn unmatched_granular_policy_still_prompts_for_restricted_sandbox_escalation() {
                 }),
                 permission_profile: &PermissionProfile::read_only(),
                 file_system_sandbox_policy: &read_only_file_system_sandbox_policy(),
-                sandbox_cwd: Path::new("/tmp"),
+                windows_sandbox_level: WindowsSandboxLevel::Disabled,
                 sandbox_permissions: SandboxPermissions::RequireEscalated,
                 used_complex_parsing: false,
                 command_origin: ExecPolicyCommandOrigin::Generic,
@@ -1149,7 +1150,7 @@ fn unmatched_on_request_uses_split_filesystem_policy_for_escalation_prompts() {
                 approval_policy: AskForApproval::OnRequest,
                 permission_profile: &PermissionProfile::Disabled,
                 file_system_sandbox_policy: &restricted_file_system_policy,
-                sandbox_cwd: Path::new("/tmp"),
+                windows_sandbox_level: WindowsSandboxLevel::Disabled,
                 sandbox_permissions: SandboxPermissions::RequireEscalated,
                 used_complex_parsing: false,
                 command_origin: ExecPolicyCommandOrigin::Generic,
@@ -1170,7 +1171,7 @@ fn known_safe_on_request_still_prompts_for_restricted_sandbox_escalation() {
                 approval_policy: AskForApproval::OnRequest,
                 permission_profile: &PermissionProfile::workspace_write(),
                 file_system_sandbox_policy: &workspace_write_file_system_sandbox_policy(),
-                sandbox_cwd: Path::new("/tmp"),
+                windows_sandbox_level: WindowsSandboxLevel::RestrictedToken,
                 sandbox_permissions: SandboxPermissions::RequireEscalated,
                 used_complex_parsing: false,
                 command_origin: ExecPolicyCommandOrigin::Generic,
@@ -1180,7 +1181,7 @@ fn known_safe_on_request_still_prompts_for_restricted_sandbox_escalation() {
 }
 
 #[test]
-fn managed_cwd_write_profile_is_not_read_only() {
+fn managed_cwd_write_profile_has_filesystem_restrictions() {
     let file_system_sandbox_policy = FileSystemSandboxPolicy::restricted(vec![
         FileSystemSandboxEntry {
             path: FileSystemPath::Special {
@@ -1200,15 +1201,14 @@ fn managed_cwd_write_profile_is_not_read_only() {
         NetworkSandboxPolicy::Restricted,
     );
 
-    assert!(!profile_is_managed_read_only(
+    assert!(profile_has_managed_filesystem_restrictions(
         &permission_profile,
         &file_system_sandbox_policy,
-        Path::new("/tmp/project")
     ));
 }
 
 #[test]
-fn managed_unresolvable_write_profile_is_still_read_only() {
+fn managed_unresolvable_write_profile_has_filesystem_restrictions() {
     let file_system_sandbox_policy = FileSystemSandboxPolicy::restricted(vec![
         FileSystemSandboxEntry {
             path: FileSystemPath::Special {
@@ -1231,10 +1231,29 @@ fn managed_unresolvable_write_profile_is_still_read_only() {
         NetworkSandboxPolicy::Restricted,
     );
 
-    assert!(profile_is_managed_read_only(
+    assert!(profile_has_managed_filesystem_restrictions(
         &permission_profile,
         &file_system_sandbox_policy,
-        Path::new("/tmp/project")
+    ));
+}
+
+#[test]
+fn managed_full_disk_write_profile_has_no_filesystem_restrictions() {
+    let file_system_sandbox_policy =
+        FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry {
+            path: FileSystemPath::Special {
+                value: FileSystemSpecialPath::Root,
+            },
+            access: FileSystemAccessMode::Write,
+        }]);
+    let permission_profile = PermissionProfile::from_runtime_permissions(
+        &file_system_sandbox_policy,
+        NetworkSandboxPolicy::Restricted,
+    );
+
+    assert!(!profile_has_managed_filesystem_restrictions(
+        &permission_profile,
+        &file_system_sandbox_policy,
     ));
 }
 
@@ -1366,7 +1385,7 @@ async fn mixed_rule_and_sandbox_prompt_prioritizes_rule_for_rejection_decision()
             }),
             permission_profile: PermissionProfile::read_only(),
             file_system_sandbox_policy: &read_only_file_system_sandbox_policy(),
-            sandbox_cwd: Path::new("/tmp"),
+            windows_sandbox_level: WindowsSandboxLevel::Disabled,
             sandbox_permissions: SandboxPermissions::RequireEscalated,
             prefix_rule: None,
         })
@@ -1404,7 +1423,7 @@ async fn mixed_rule_and_sandbox_prompt_rejects_when_granular_rules_are_disabled(
             }),
             permission_profile: PermissionProfile::read_only(),
             file_system_sandbox_policy: &read_only_file_system_sandbox_policy(),
-            sandbox_cwd: Path::new("/tmp"),
+            windows_sandbox_level: WindowsSandboxLevel::Disabled,
             sandbox_permissions: SandboxPermissions::RequireEscalated,
             prefix_rule: None,
         })
@@ -1429,7 +1448,7 @@ async fn exec_approval_requirement_falls_back_to_heuristics() {
             approval_policy: AskForApproval::UnlessTrusted,
             permission_profile: PermissionProfile::read_only(),
             file_system_sandbox_policy: &read_only_file_system_sandbox_policy(),
-            sandbox_cwd: Path::new("/tmp"),
+            windows_sandbox_level: WindowsSandboxLevel::Disabled,
             sandbox_permissions: SandboxPermissions::UseDefault,
             prefix_rule: None,
         })
@@ -1455,7 +1474,7 @@ async fn empty_bash_lc_script_falls_back_to_original_command() {
             approval_policy: AskForApproval::UnlessTrusted,
             permission_profile: PermissionProfile::read_only(),
             file_system_sandbox_policy: &read_only_file_system_sandbox_policy(),
-            sandbox_cwd: Path::new("/tmp"),
+            windows_sandbox_level: WindowsSandboxLevel::Disabled,
             sandbox_permissions: SandboxPermissions::UseDefault,
             prefix_rule: None,
         })
@@ -1485,7 +1504,7 @@ async fn whitespace_bash_lc_script_falls_back_to_original_command() {
             approval_policy: AskForApproval::UnlessTrusted,
             permission_profile: PermissionProfile::read_only(),
             file_system_sandbox_policy: &read_only_file_system_sandbox_policy(),
-            sandbox_cwd: Path::new("/tmp"),
+            windows_sandbox_level: WindowsSandboxLevel::Disabled,
             sandbox_permissions: SandboxPermissions::UseDefault,
             prefix_rule: None,
         })
@@ -1515,7 +1534,7 @@ async fn request_rule_uses_prefix_rule() {
             approval_policy: AskForApproval::OnRequest,
             permission_profile: PermissionProfile::read_only(),
             file_system_sandbox_policy: &read_only_file_system_sandbox_policy(),
-            sandbox_cwd: Path::new("/tmp"),
+            windows_sandbox_level: WindowsSandboxLevel::Disabled,
             sandbox_permissions: SandboxPermissions::RequireEscalated,
             prefix_rule: Some(vec!["cargo".to_string(), "install".to_string()]),
         })
@@ -1548,7 +1567,7 @@ async fn request_rule_falls_back_when_prefix_rule_does_not_approve_all_commands(
             approval_policy: AskForApproval::OnRequest,
             permission_profile: PermissionProfile::Disabled,
             file_system_sandbox_policy: &unrestricted_file_system_sandbox_policy(),
-            sandbox_cwd: Path::new("/tmp"),
+            windows_sandbox_level: WindowsSandboxLevel::Disabled,
             sandbox_permissions: SandboxPermissions::RequireEscalated,
             prefix_rule: Some(vec!["cargo".to_string(), "install".to_string()]),
         })
@@ -1588,7 +1607,7 @@ async fn heuristics_apply_when_other_commands_match_policy() {
                 approval_policy: AskForApproval::UnlessTrusted,
                 permission_profile: PermissionProfile::Disabled,
                 file_system_sandbox_policy: &unrestricted_file_system_sandbox_policy(),
-                sandbox_cwd: Path::new("/tmp"),
+                windows_sandbox_level: WindowsSandboxLevel::Disabled,
                 sandbox_permissions: SandboxPermissions::UseDefault,
                 prefix_rule: None,
             })
@@ -2079,7 +2098,7 @@ async fn verify_approval_requirement_for_unsafe_powershell_command() {
                 approval_policy: AskForApproval::OnRequest,
                 permission_profile: PermissionProfile::read_only(),
                 file_system_sandbox_policy: &read_only_file_system_sandbox_policy(),
-                sandbox_cwd: Path::new("/tmp"),
+                windows_sandbox_level: WindowsSandboxLevel::Disabled,
                 sandbox_permissions: permissions,
                 prefix_rule: None,
             })
@@ -2104,7 +2123,7 @@ async fn verify_approval_requirement_for_unsafe_powershell_command() {
                 approval_policy: AskForApproval::OnRequest,
                 permission_profile: PermissionProfile::read_only(),
                 file_system_sandbox_policy: &read_only_file_system_sandbox_policy(),
-                sandbox_cwd: Path::new("/tmp"),
+                windows_sandbox_level: WindowsSandboxLevel::Disabled,
                 sandbox_permissions: permissions,
                 prefix_rule: None,
             })
@@ -2125,7 +2144,7 @@ async fn verify_approval_requirement_for_unsafe_powershell_command() {
                 approval_policy: AskForApproval::Never,
                 permission_profile: PermissionProfile::read_only(),
                 file_system_sandbox_policy: &read_only_file_system_sandbox_policy(),
-                sandbox_cwd: Path::new("/tmp"),
+                windows_sandbox_level: WindowsSandboxLevel::Disabled,
                 sandbox_permissions: permissions,
                 prefix_rule: None,
             })
@@ -2225,7 +2244,7 @@ async fn exec_approval_requirement_for_command(
             approval_policy,
             permission_profile,
             file_system_sandbox_policy: &file_system_sandbox_policy,
-            sandbox_cwd: Path::new("/tmp"),
+            windows_sandbox_level: WindowsSandboxLevel::RestrictedToken,
             sandbox_permissions,
             prefix_rule,
         })
